@@ -1,0 +1,85 @@
+pool:
+  name: 'Default' 
+
+variables:
+- group: docker-hub-creds
+- name: imageName
+  value: '$(DOCKER_HUB_USER)/solar-system'
+# Custom MongoDB Credentials
+- name: dbUser
+  value: 'planetAdmin'
+- name: dbPass
+  value: 'galacticPass789'
+
+stages:
+- stage: BuildStage
+  displayName: '1. Build and Push'
+  jobs:
+  - job: BuildJob
+    steps:
+    - powershell: |
+        podman build -t $(imageName):latest .
+        $env:DOCKER_TOKEN | podman login docker.io -u "$(DOCKER_HUB_USER)" --password-stdin
+        podman push $(imageName):latest
+      env:
+        DOCKER_TOKEN: $(DOCKER_HUB_TOKEN)
+      displayName: 'Podman Build and Push'
+
+- stage: DeployStage
+  displayName: '2. Deploy and Seed'
+  dependsOn: BuildStage
+  jobs:
+  - job: DeployJob
+    steps:
+    - powershell: |
+        # --- 1. SMART CLEANUP (Fixes the PowerShell Code 1 Error) ---
+        Write-Host "Checking for existing app-stack..."
+        $podList = podman pod ps --format "{{.Name}}"
+        if ($podList -like "*app-stack*") {
+            Write-Host "Existing pod found. Removing..."
+            podman pod stop app-stack -t 0
+            podman pod rm -f app-stack
+        } else {
+            Write-Host "No existing pod found. Skipping cleanup."
+        }
+
+        # --- 2. CREATE INFRASTRUCTURE ---
+        podman pod create --name app-stack -p 3000:3000 -p 27017:27017
+
+        # --- 3. START DATABASE ---
+        podman run -d --pod app-stack --name mongodb-db `
+          -e MONGO_INITDB_ROOT_USERNAME=$(dbUser) `
+          -e MONGO_INITDB_ROOT_PASSWORD=$(dbPass) `
+          mongo
+
+        # --- 4. WAIT FOR DB TO INITIALIZE ---
+        Write-Host "Waiting 20 seconds for MongoDB to start..."
+        Start-Sleep -Seconds 20
+
+        # --- 5. START APP (Matching app.js exactly) ---
+        # Note: We provide MONGO_URI, MONGO_USERNAME, and MONGO_PASSWORD 
+        # to satisfy the mongoose.connect call in your app.js
+        podman run -d --pod app-stack --name my-node-container `
+          -e MONGO_URI="mongodb://127.0.0.1:27017/solarSystem?authSource=admin" `
+          -e MONGO_USERNAME="$(dbUser)" `
+          -e MONGO_PASSWORD="$(dbPass)" `
+          $(imageName):latest
+
+        # --- 6. SEED DATA ---
+        Write-Host "Seeding planets into solarSystem database..."
+        podman exec -i mongodb-db mongosh -u $(dbUser) -p $(dbPass) --authenticationDatabase admin --eval "
+          const db = db.getSiblingDB('solarSystem');
+          db.planets.deleteMany({});
+          db.planets.insertMany([
+            { id: 1, name: 'Mercury', description: 'Smallest planet.', image: 'https://gitlab.com/sidd-harth/solar-system/-/raw/main/images/mercury.png' },
+            { id: 2, name: 'Venus', description: 'Hottest planet.', image: 'https://gitlab.com/sidd-harth/solar-system/-/raw/main/images/venus.png' },
+            { id: 3, name: 'Earth', description: 'Our home planet.', image: 'https://gitlab.com/sidd-harth/solar-system/-/raw/main/images/earth.png' }
+          ]);
+        "
+      displayName: 'Podman Orchestration'
+
+    - powershell: |
+        Write-Host "--- VERIFYING LOGS ---"
+        Start-Sleep -Seconds 5
+        podman logs my-node-container
+      displayName: 'Final Connection Check'
